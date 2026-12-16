@@ -104,6 +104,27 @@ public sealed class ParakeetAsr : IDisposable
     public ConformerEncoder Encoder { get; }
     public TdtDecoder Decoder { get; }
 
+    // Stage handoff buffers (mel features, encoder output) are pooled across calls — the encoder's workspace
+    // pattern — so a transcription churns no LOH-sized arrays per utterance. The pools are capped: concurrent
+    // callers beyond the cap allocate fresh, which is correct but slower.
+    private readonly System.Collections.Concurrent.ConcurrentBag<float[]> _featurePool = new();
+    private readonly System.Collections.Concurrent.ConcurrentBag<float[]> _encoderPool = new();
+    private const int HandoffPoolCap = 4;
+
+    private static float[] RentBuffer(System.Collections.Concurrent.ConcurrentBag<float[]> pool, int length)
+    {
+        while (pool.TryTake(out var buf))
+        {
+            if (buf.Length >= length) return buf;
+        }
+        return new float[length];
+    }
+
+    private static void ReturnBuffer(System.Collections.Concurrent.ConcurrentBag<float[]> pool, float[] buf)
+    {
+        if (pool.Count < HandoffPoolCap) pool.Add(buf);
+    }
+
     /// <summary>Loads a model from a <c>.nemo</c> file, an extracted NeMo directory, a directory holding a <c>.nemo</c>
     /// file, or an ONNX export directory.</summary>
     public static ParakeetAsr Load(string path, ParakeetOptions? options = null)
@@ -195,26 +216,42 @@ public sealed class ParakeetAsr : IDisposable
         if (audio.Length < Config.Mel.NFft)
             return new Transcription("", [], [], seconds, TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero);
         var sw = Stopwatch.StartNew();
-        float[] features = Frontend.Compute(audio, Parallelism);
         int melFrames = Frontend.FrameCount(audio.Length);
-        var tFeat = sw.Elapsed;
-        ct.ThrowIfCancellationRequested();
+        float[] features = RentBuffer(_featurePool, checked((int)((long)melFrames * Config.Mel.Features)));
+        try
+        {
+            features = Frontend.Compute(audio, Parallelism, features);
+            var tFeat = sw.Elapsed;
+            ct.ThrowIfCancellationRequested();
 
-        int chunkFrames = Options.ChunkSeconds > 0 ? SecondsToMelFrames(Options.ChunkSeconds) : int.MaxValue;
-        if (melFrames > chunkFrames)
-            return TranscribeChunked(features, melFrames, seconds, tFeat, ct, onText);
+            int chunkFrames = Options.ChunkSeconds > 0 ? SecondsToMelFrames(Options.ChunkSeconds) : int.MaxValue;
+            if (melFrames > chunkFrames)
+                return TranscribeChunked(features, melFrames, seconds, tFeat, ct, onText);
 
-        sw.Restart();
-        float[] enc = Encoder.Forward(features, melFrames, Parallelism);
-        int frames = Config.EncoderFrames(melFrames);
-        var tEnc = sw.Elapsed;
-        ct.ThrowIfCancellationRequested();
+            sw.Restart();
+            int frames = Config.EncoderFrames(melFrames);
+            float[] enc = RentBuffer(_encoderPool, checked((int)((long)frames * Config.DModel)));
+            try
+            {
+                enc = Encoder.Forward(features, melFrames, Parallelism, null, enc);
+                var tEnc = sw.Elapsed;
+                ct.ThrowIfCancellationRequested();
 
-        sw.Restart();
-        Action<DecodedToken>? stream = onText == null ? null : tok => EmitText(tok, onText);
-        var decoded = Decoder.Decode(enc, frames, Parallelism, ct, stream);
-        var tDec = sw.Elapsed;
-        return BuildResult(decoded, seconds, tFeat, tEnc, tDec);
+                sw.Restart();
+                Action<DecodedToken>? stream = onText == null ? null : tok => EmitText(tok, onText);
+                var decoded = Decoder.Decode(enc, frames, Parallelism, ct, stream);
+                var tDec = sw.Elapsed;
+                return BuildResult(decoded, seconds, tFeat, tEnc, tDec);
+            }
+            finally
+            {
+                ReturnBuffer(_encoderPool, enc);
+            }
+        }
+        finally
+        {
+            ReturnBuffer(_featurePool, features);
+        }
     }
 
     private int SecondsToMelFrames(double seconds) => (int)Math.Round(seconds * Config.Mel.SampleRate / Config.Mel.HopLength);
@@ -234,55 +271,66 @@ public sealed class ParakeetAsr : IDisposable
     private Transcription TranscribeChunked(float[] features, int melFrames, double seconds, TimeSpan tFeat, CancellationToken ct, Action<string>? onText)
     {
         int bins = Config.Mel.Features, sub = Config.SubsamplingFactor;
+        int chunkSize = SecondsToMelFrames(Options.ChunkSeconds);
         var oracle = new ChainBoundaryOracle(new MelEnergyBoundaryOracle(features, melFrames, bins), new MidpointBoundaryOracle());
-        var plan = ChunkPlanner.Plan(melFrames, SecondsToMelFrames(Options.ChunkSeconds), SecondsToMelFrames(Options.ChunkOverlapSeconds), sub, oracle);
+        var plan = ChunkPlanner.Plan(melFrames, chunkSize, SecondsToMelFrames(Options.ChunkOverlapSeconds), sub, oracle);
 
         var all = new List<DecodedToken>();
         TimeSpan tEnc = TimeSpan.Zero, tDec = TimeSpan.Zero;
-        for (int i = 0; i < plan.Count; i++)
+        // One window-encoder buffer serves every window — they run in sequence — and a full window's encoder
+        // output is tens of MB, so allocating it per window would dominate the chunked path.
+        float[] enc = RentBuffer(_encoderPool, checked((int)((long)Config.EncoderFrames(chunkSize) * Config.DModel)));
+        try
         {
-            var win = plan[i];
-            int windowMel = win.End - win.Start;
-            // Window starts are multiples of the subsampling factor, so these are exact.
-            int frameOffset = win.Start / sub;
-            int emitStart = (win.EmitStart - win.Start) / sub;
-            int emitEnd = i == plan.Count - 1 ? int.MaxValue : (win.EmitEnd - win.Start) / sub;
-
-            var sw = Stopwatch.StartNew();
-            float[] enc = Encoder.Forward(features.AsSpan((int)((long)win.Start * bins), windowMel * bins), windowMel, Parallelism);
-            int frames = Config.EncoderFrames(windowMel);
-            tEnc += sw.Elapsed;
-            ct.ThrowIfCancellationRequested();
-
-            sw.Restart();
-            var previous = all.Count > 0 ? all.GetRange(Math.Max(0, all.Count - SeamDeduper.HeadTokens), Math.Min(all.Count, SeamDeduper.HeadTokens)) : [];
-            var head = new List<DecodedToken>();
-            bool resolved = i == 0;
-
-            void Keep(DecodedToken tok)
+            for (int i = 0; i < plan.Count; i++)
             {
-                all.Add(tok);
-                if (onText != null) EmitText(tok, onText);
+                var win = plan[i];
+                int windowMel = win.End - win.Start;
+                // Window starts are multiples of the subsampling factor, so these are exact.
+                int frameOffset = win.Start / sub;
+                int emitStart = (win.EmitStart - win.Start) / sub;
+                int emitEnd = i == plan.Count - 1 ? int.MaxValue : (win.EmitEnd - win.Start) / sub;
+
+                var sw = Stopwatch.StartNew();
+                enc = Encoder.Forward(features.AsSpan((int)((long)win.Start * bins), windowMel * bins), windowMel, Parallelism, null, enc);
+                int frames = Config.EncoderFrames(windowMel);
+                tEnc += sw.Elapsed;
+                ct.ThrowIfCancellationRequested();
+
+                sw.Restart();
+                var previous = all.Count > 0 ? all.GetRange(Math.Max(0, all.Count - SeamDeduper.HeadTokens), Math.Min(all.Count, SeamDeduper.HeadTokens)) : [];
+                var head = new List<DecodedToken>();
+                bool resolved = i == 0;
+
+                void Keep(DecodedToken tok)
+                {
+                    all.Add(tok);
+                    if (onText != null) EmitText(tok, onText);
+                }
+                void FlushHead()
+                {
+                    foreach (var tok in SeamDeduper.Resolve(previous, head)) Keep(tok);
+                    head.Clear();
+                    resolved = true;
+                }
+
+                Decoder.Decode(enc, frames, Parallelism, ct, tok =>
+                {
+                    if (tok.Frame < emitStart || tok.Frame >= emitEnd) return;
+                    var absolute = tok with { Frame = tok.Frame + frameOffset };
+                    if (resolved) { Keep(absolute); return; }
+                    head.Add(absolute);
+                    if (head.Count >= SeamDeduper.HeadTokens) FlushHead();
+                });
+                if (!resolved) FlushHead();
+                tDec += sw.Elapsed;
             }
-            void FlushHead()
-            {
-                foreach (var tok in SeamDeduper.Resolve(previous, head)) Keep(tok);
-                head.Clear();
-                resolved = true;
-            }
-
-            Decoder.Decode(enc, frames, Parallelism, ct, tok =>
-            {
-                if (tok.Frame < emitStart || tok.Frame >= emitEnd) return;
-                var absolute = tok with { Frame = tok.Frame + frameOffset };
-                if (resolved) { Keep(absolute); return; }
-                head.Add(absolute);
-                if (head.Count >= SeamDeduper.HeadTokens) FlushHead();
-            });
-            if (!resolved) FlushHead();
-            tDec += sw.Elapsed;
+            return BuildResult(all, seconds, tFeat, tEnc, tDec);
         }
-        return BuildResult(all, seconds, tFeat, tEnc, tDec);
+        finally
+        {
+            ReturnBuffer(_encoderPool, enc);
+        }
     }
 
     private Transcription BuildResult(List<DecodedToken> decoded, double seconds, TimeSpan tFeat, TimeSpan tEnc, TimeSpan tDec)

@@ -132,10 +132,15 @@ public sealed unsafe class ConformerEncoder : IDisposable
     public ParakeetConfig Config => _cfg;
 
     /// <summary>Encodes <c>[melFrames, features]</c> features into <c>[EncoderFrames(melFrames), d_model]</c>.</summary>
-    public float[] Forward(ReadOnlySpan<float> features, int melFrames, Parallelism par, TraceCallback? trace = null)
+    public float[] Forward(ReadOnlySpan<float> features, int melFrames, Parallelism par, TraceCallback? trace = null) =>
+        Forward(features, melFrames, par, trace, null);
+
+    /// <summary>Encodes into <paramref name="output"/> (length ≥ <c>EncoderFrames(melFrames) * DModel</c>) and returns
+    /// it; passing a pooled buffer keeps the encoder allocation-free per call.</summary>
+    public float[] Forward(ReadOnlySpan<float> features, int melFrames, Parallelism par, TraceCallback? trace, float[]? output)
     {
         int t = _cfg.EncoderFrames(melFrames);
-        var result = new float[(long)t * _cfg.DModel];
+        var result = output ?? new float[(long)t * _cfg.DModel];
         var ws = RentWorkspace(t, _sub.ScratchSize(melFrames));
         try
         {

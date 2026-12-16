@@ -86,17 +86,26 @@ public sealed unsafe class TdtDecoder : IDisposable
     public List<DecodedToken> Decode(ReadOnlySpan<float> encoder, int frames, Parallelism par, CancellationToken ct = default,
                                      Action<DecodedToken>? onToken = null, StepCallback? onStep = null)
     {
+        if (frames <= 0) return [];
+        var ws = RentWorkspace(frames);
+        try
+        {
+            return DecodeCore(encoder, frames, ws, par, ct, onToken, onStep);
+        }
+        finally
+        {
+            ReturnWorkspace(ws);
+        }
+    }
+
+    private List<DecodedToken> DecodeCore(ReadOnlySpan<float> encoder, int frames, DecoderWorkspace ws, Parallelism par,
+                                          CancellationToken ct, Action<DecodedToken>? onToken, StepCallback? onStep)
+    {
         var tokens = new List<DecodedToken>();
-        if (frames <= 0) return tokens;
         int h = _h, g = 4 * h, blank = _cfg.BlankId, vocab = _cfg.VocabSize + 1, nDur = _cfg.Durations.Length;
-        using var encProj = new NativeBuffer<float>((long)frames * _j, zero: false);
-        using var state = new NativeBuffer<float>(2L * _layers * h);            // h and c per layer (zero init)
-        using var next = new NativeBuffer<float>(2L * _layers * h);
-        using var gates = new NativeBuffer<float>(g, zero: false);
-        using var cat = new NativeBuffer<float>(2L * h, zero: false);
-        using var predProj = new NativeBuffer<float>(_j, zero: false);
-        using var hidden = new NativeBuffer<float>(_j, zero: false);
-        using var logits = new NativeBuffer<float>(_outDim, zero: false);
+        NativeBuffer<float> encProj = ws.EncProj, state = ws.State, next = ws.Next, gates = ws.Gates,
+            cat = ws.Cat, predProj = ws.PredProj, hidden = ws.Hidden, logits = ws.Logits;
+        state.Clear(); // pooled state: the LSTM cells start at zero for every decode
 
         fixed (float* enc = encoder)
             Gemm.Multiply(enc, _cfg.DModel, frames, _jointEnc, encProj.Ptr, _j, par, _jointEncB.Ptr);
@@ -175,8 +184,62 @@ public sealed unsafe class TdtDecoder : IDisposable
         }
     }
 
+    // Per-call scratch is pooled (the encoder's workspace pattern): decoding would otherwise
+    // allocate and free the joint-projection buffer (~1 MB for a conversational utterance) on every call.
+    private readonly System.Collections.Concurrent.ConcurrentBag<DecoderWorkspace> _pool = new();
+
+    private DecoderWorkspace RentWorkspace(int frames)
+    {
+        while (_pool.TryTake(out var ws))
+        {
+            if (ws.Frames >= frames) return ws;
+            ws.Dispose();
+        }
+        int cap = (frames + 63) / 64 * 64;
+        int h = _h;
+        return new DecoderWorkspace
+        {
+            Frames = cap,
+            EncProj = new NativeBuffer<float>((long)cap * _j, zero: false),
+            State = new NativeBuffer<float>(2L * _layers * h),
+            Next = new NativeBuffer<float>(2L * _layers * h),
+            Gates = new NativeBuffer<float>(4 * h, zero: false),
+            Cat = new NativeBuffer<float>(2 * h, zero: false),
+            PredProj = new NativeBuffer<float>(_j, zero: false),
+            Hidden = new NativeBuffer<float>(_j, zero: false),
+            Logits = new NativeBuffer<float>(_outDim, zero: false),
+        };
+    }
+
+    private void ReturnWorkspace(DecoderWorkspace ws)
+    {
+        if (_pool.Count < Environment.ProcessorCount) _pool.Add(ws);
+        else ws.Dispose();
+    }
+
+    /// <summary>Scratch buffers for one decode; capacities grow with the longest input seen.</summary>
+    private sealed class DecoderWorkspace : IDisposable
+    {
+        public required int Frames { get; init; }
+        public required NativeBuffer<float> EncProj { get; init; }   // [frames, _j] joint input projection
+        public required NativeBuffer<float> State { get; init; }     // h and c per layer (zeroed per decode)
+        public required NativeBuffer<float> Next { get; init; }      // h and c per layer, next step
+        public required NativeBuffer<float> Gates { get; init; }     // [4h] LSTM gates
+        public required NativeBuffer<float> Cat { get; init; }       // [2h] concatenated h_prev/h_in
+        public required NativeBuffer<float> PredProj { get; init; }  // [_j] prediction projection
+        public required NativeBuffer<float> Hidden { get; init; }    // [_j] relu(enc_t + pred)
+        public required NativeBuffer<float> Logits { get; init; }    // [_outDim] joint output
+
+        public void Dispose()
+        {
+            EncProj.Dispose(); State.Dispose(); Next.Dispose(); Gates.Dispose(); Cat.Dispose();
+            PredProj.Dispose(); Hidden.Dispose(); Logits.Dispose();
+        }
+    }
+
     public void Dispose()
     {
+        while (_pool.TryTake(out var ws)) ws.Dispose();
         _embedIn.Dispose();
         _whh0.Dispose();
         foreach (var m in _wcat) m.Dispose();

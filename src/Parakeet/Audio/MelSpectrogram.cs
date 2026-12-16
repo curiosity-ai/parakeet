@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Numerics;
 using Parakeet.Numerics;
 
@@ -36,6 +37,9 @@ public sealed record MelOptions
 /// </summary>
 public sealed unsafe class MelSpectrogram
 {
+    // The shared ArrayPool's internal element cap — rents above it are not served from the pool.
+    private const int SharedPoolMax = 1_000_000;
+
     private readonly MelOptions _o;
     private readonly double[] _window;      // n_fft long, the win_length Hann window centered with zero padding
     private readonly float[] _filters;      // [features, bins] Slaney mel filterbank
@@ -72,7 +76,11 @@ public sealed unsafe class MelSpectrogram
     public int FrameCount(int samples) => samples / _o.HopLength + 1;
 
     /// <summary>Computes <c>[frames, features]</c> features of 16 kHz mono audio.</summary>
-    public float[] Compute(ReadOnlySpan<float> audio, Parallelism? par = null)
+    public float[] Compute(ReadOnlySpan<float> audio, Parallelism? par = null) => Compute(audio, par, null);
+
+    /// <summary>Computes features into <paramref name="features"/> (length ≥ <c>FrameCount(audio.Length) * Features</c>);
+    /// returns it. Passing a pooled buffer keeps the front end allocation-free per call.</summary>
+    public float[] Compute(ReadOnlySpan<float> audio, Parallelism? par, float[]? features)
     {
         par ??= Parallelism.Single;
         int n = audio.Length;
@@ -81,50 +89,70 @@ public sealed unsafe class MelSpectrogram
         int frames = FrameCount(n);
         int F = _o.Features, bins = _o.NFft / 2 + 1;
 
-        // Pre-emphasis (float32, like the reference), then center padding.
-        var padded = new float[n + 2 * pad];
-        padded[pad] = audio[0];
-        for (int i = 1; i < n; i++) padded[pad + i] = audio[i] - _o.Preemphasis * audio[i - 1];
-        if (_o.PadMode == StftPadMode.Reflect)
+        // Pre-emphasis (float32, like the reference), then center padding. The padded copy and the per-range FFT
+        // scratch are pooled: for conversational utterances they are hundreds of KB per call otherwise. The guard
+        // is the shared pool's internal element cap; longer audio (chunked transcription) allocates fresh.
+        int paddedLength = n + 2 * pad;
+        bool pooledPadded = paddedLength <= SharedPoolMax;
+        float[] padded = pooledPadded ? ArrayPool<float>.Shared.Rent(paddedLength) : new float[paddedLength];
+        try
         {
-            if (n <= pad) throw new ArgumentException($"Reflect padding needs more than {pad} samples.");
-            for (int i = 0; i < pad; i++)
+            padded[pad] = audio[0];
+            for (int i = 1; i < n; i++) padded[pad + i] = audio[i] - _o.Preemphasis * audio[i - 1];
+            if (_o.PadMode == StftPadMode.Reflect)
             {
-                padded[pad - 1 - i] = padded[pad + 1 + i];
-                padded[pad + n + i] = padded[pad + n - 2 - i];
-            }
-        }
-
-        var feats = new float[(long)frames * F];
-        fixed (float* src = padded)
-        fixed (float* dst = feats)
-        {
-            float* s = src;
-            float* d = dst;
-            par.ForRange(frames, 16, (f0, f1) =>
-            {
-                var re = new double[_o.NFft];
-                var im = new double[_o.NFft];
-                var power = new float[bins];
-                for (int f = f0; f < f1; f++)
+                if (n <= pad) throw new ArgumentException($"Reflect padding needs more than {pad} samples.");
+                for (int i = 0; i < pad; i++)
                 {
-                    float* x = s + (long)f * _o.HopLength;
-                    for (int i = 0; i < _o.NFft; i++) { re[i] = x[i] * _window[i]; im[i] = 0; }
-                    _fft.Forward(re, im);
-                    for (int k = 0; k < bins; k++) power[k] = (float)(re[k] * re[k] + im[k] * im[k]);
-                    float* row = d + (long)f * F;
-                    for (int m = 0; m < F; m++)
-                    {
-                        float acc = 0;
-                        int b0 = _filterStart[m], b1 = _filterEnd[m];
-                        for (int k = b0; k < b1; k++) acc += power[k] * _filters[m * bins + k];
-                        row[m] = MathF.Log(acc + _o.LogZeroGuard);
-                    }
+                    padded[pad - 1 - i] = padded[pad + 1 + i];
+                    padded[pad + n + i] = padded[pad + n - 2 - i];
                 }
-            });
+            }
+
+            var feats = features ?? new float[(long)frames * F];
+            fixed (float* src = padded)
+            fixed (float* dst = feats)
+            {
+                float* s = src;
+                float* d = dst;
+                par.ForRange(frames, 16, (f0, f1) =>
+                {
+                    var re = ArrayPool<double>.Shared.Rent(_o.NFft);
+                    var im = ArrayPool<double>.Shared.Rent(_o.NFft);
+                    var power = ArrayPool<float>.Shared.Rent(bins);
+                    try
+                    {
+                        for (int f = f0; f < f1; f++)
+                        {
+                            float* x = s + (long)f * _o.HopLength;
+                            for (int i = 0; i < _o.NFft; i++) { re[i] = x[i] * _window[i]; im[i] = 0; }
+                            _fft.Forward(re, im);
+                            for (int k = 0; k < bins; k++) power[k] = (float)(re[k] * re[k] + im[k] * im[k]);
+                            float* row = d + (long)f * F;
+                            for (int m = 0; m < F; m++)
+                            {
+                                float acc = 0;
+                                int b0 = _filterStart[m], b1 = _filterEnd[m];
+                                for (int k = b0; k < b1; k++) acc += power[k] * _filters[m * bins + k];
+                                row[m] = MathF.Log(acc + _o.LogZeroGuard);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        ArrayPool<double>.Shared.Return(re);
+                        ArrayPool<double>.Shared.Return(im);
+                        ArrayPool<float>.Shared.Return(power);
+                    }
+                });
+            }
+            if (_o.NormalizePerFeature) NormalizePerFeature(feats, frames, F);
+            return feats;
         }
-        if (_o.NormalizePerFeature) NormalizePerFeature(feats, frames, F);
-        return feats;
+        finally
+        {
+            if (pooledPadded) ArrayPool<float>.Shared.Return(padded);
+        }
     }
 
     private static void NormalizePerFeature(float[] feats, int frames, int F)
